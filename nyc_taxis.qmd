@@ -1,0 +1,818 @@
+---
+title: "NYC Taxis Analysis"
+author: "Rudi Field"
+date: "`r Sys.Date()`"
+format:
+  html:
+    toc: true
+    df-print: kable
+    embed-resources: true
+---
+
+```{r Set-up}
+#| message: FALSE
+#| echo:  FALSE
+
+#install.packages("tidyverse")
+#install.packages("here")
+library(tidyverse)
+library(here)
+
+taxi_trips <- read_csv(here("Data", "Raw", "taxi_trips.csv"),
+                       na=c("", "NA"),
+                       col_types=cols(VendorID=col_factor(
+                                        levels=c("1","2","3")
+                                        ),
+                                      store_and_fwd_flag=col_factor(
+                                        levels=c("N", "Y")
+                                      ),
+                                      RatecodeID=col_factor(
+                                        levels=c("1","2","3","4","5","8")
+                                      ),
+                                      PaymentType=col_factor(
+                                        levels=c("1","2","3","4","5","7")
+                                      ),
+                                      trip_type=col_factor(
+                                        levels=c("1","2","3")
+                                      )))
+
+taxi_time_location <- read_csv(here("Data", "Raw", "taxi_time_location.csv"),
+                          na=c("", "NA"),
+                          col_types=cols(trip_type=col_factor(
+                                          levels=c("pickup", "drop off")
+                                        ),
+                                         time=col_datetime(),
+                                         location_codeID=col_character()
+                                      ))
+
+taxi_zone_lookup <- read_csv(here("Data", "Raw", "taxi_zone_lookup.csv"),
+                             na=c("","NA", "Unknown", "N/A", "NV"),
+                             col_types=cols(LocationID=col_character(),
+                                             Borough=col_factor(
+                                                levels=c("EWR", "Queens", "Bronx",
+                                                         "Manhattan", "Staten Island",
+                                                         "Brooklyn")
+                                            ),
+                                             service_zone=col_factor(
+                                                levels=c("EWR", "Boro Zone",
+                                                        "Yellow Zone", "Airports")
+                                             )))
+```
+
+```{r Data Cleaning}
+#| echo: FALSE
+
+#Renaming column names
+names(taxi_trips)=str_to_lower(names(taxi_trips)) %>% 
+  str_replace("id", "_id")
+names(taxi_zone_lookup)=str_to_lower(names(taxi_zone_lookup)) %>% 
+  str_replace("id", "_id")
+names(taxi_time_location)=str_to_lower(names(taxi_time_location)) %>% 
+  str_replace("id", "_id")
+  #All column names are now lowercase
+  #"id" is now separated within an underscore
+
+names(taxi_trips)[15] <- "payment_type"
+  #hardcoding column name, as it didn't contain any spacing
+
+
+#Filtering for observations from 2021
+taxi_time_location <- taxi_time_location %>% 
+  filter(year(time)==2021)
+  #Keeping observations from 2021 using datetime values
+
+taxi_trips <- taxi_trips %>% 
+  filter(unique_id %in% unique(taxi_time_location$unique_id))
+  #Keeping observations from 2021 by matching unique_id from taxi_time_location
+
+
+
+#Checking for duplicates
+taxi_trips <- distinct(taxi_trips)
+  #Removed dupe rows from taxi_trips
+```
+
+# Profiling Missing Data
+
+The table below presents information on the quantity and location of
+missing data, across all datasets. Almost all missing values identified
+were from only four columns. The column 'ehail_fee' was removed entirely
+as there was no non-missing value.
+
+Rows were not dropped from tables on the basis that they contained
+missing values, as there is a lot of information in the remaining
+columns that can be analysed. When analysing columns containing missing
+values, the values can simply be dropped and excluded at the time of
+analysis.
+
+```{r Identifying missing data}
+#| echo: FALSE
+
+source(here("Programs", "Functions", "missing_count.R"))
+
+missing_data <- bind_rows(missing_count(taxi_time_location),
+                          missing_count(taxi_trips),
+                          missing_count(taxi_zone_lookup))
+  #concatenating the function output for each dataframe
+  #produces a tibble with all information on missing data
+
+names(missing_data) <- c("variable", "no_missing", "dataset") 
+  #renaming tibble 
+missing_data <- arrange(missing_data,
+        desc(no_missing))
+  #sorting by descending total number of NA
+
+
+taxi_trips <- taxi_trips %>% 
+  select(-ehail_fee)
+  #dropping variable 'ehail_fee' as it contained only NA
+
+missing_data
+```
+
+# Exploring the Data
+
+## Identifying Outliers
+
+The main dataset from which analysis would be conducted on should only
+contain one row for each taxi trip that occurred. Therefore, a clear
+objective when creating that dataset is for each row to represent a
+valid trip.
+
+In this project, 'invalid' trips were determined using outliers in the
+*trip_distance* variable from the *taxi_trips* dataset. If the remaining
+rows contained any missing data or unexpected values (e.g., negative
+charges), they could simply be filtered out in downstream analyses. The
+distribution of *trip_distance* after outliers have been removed can be
+seen below:
+
+```{r Removing outliers}
+#| echo: FALSE
+
+taxi_trips <- taxi_trips %>% 
+  filter(trip_distance > 0)
+  #Filtering out rows where trip_distance is negative
+
+taxi_trips <- taxi_trips %>% 
+  filter(trip_distance >= (quantile(log(taxi_trips$trip_distance)
+                                   ,0.25)-
+                          (1.5*IQR(log(taxi_trips$trip_distance)))) &
+         trip_distance <= (quantile(log(taxi_trips$trip_distance), 0.75)
+                           +(1.5*IQR(log(taxi_trips$trip_distance))))
+)
+  #Filtering out rows that have 'outlier' travel distances.
+  #Outliers determined using the log travel distance. 
+  #Identified as values that over 1.5*IQR above the 75th percentile
+  #or over 1.5*IQR below the 25th percentile
+
+ggplot(taxi_trips,
+       aes(trip_distance)) +
+  geom_density(fill="#D485AF",
+               colour="#B02E71") +
+  labs(title="The Distribution of Trip Distances",
+       x="Trip Distance (miles)",
+       y="Density",
+       subtitle="Outliers Removed") +
+  theme_minimal()
+
+
+
+```
+
+## Unexpected Values
+
+The below table shows a summary of each **numeric** variable in the
+*taxi_trips* dataset. Evidently, several of the variables that are
+associated with payments & charges contain negative values. These have
+been kept in the final dataset as they may still contain important
+information, such as which provider the trip occurred with. Removing
+these rows could could cause a misrepresentation of the volume of trips
+that occurred across the different providers. Should analysis be
+conducted using columns containing unexpected values, they will simply
+be filtered out when necessary.
+
+```{r Exploring taxi_trips}
+#| echo: FALSE
+
+numeric_summ <- as_tibble(NULL)
+  #Creating an empty tibble template
+  
+for (name in names(select(taxi_trips, where(is.numeric)))){
+    #looping through all numeric columns
+  numeric_summ <- bind_rows(numeric_summ,
+                            as_tibble(
+                              c(Column=name,
+                                summarise(taxi_trips, Mean=mean(.data[[name]], na.rm=TRUE),
+                                                      Min=min(.data[[name]], na.rm=TRUE),
+                                                      Max=max(.data[[name]], na.rm=TRUE)
+                                          )
+                                )
+                              )
+    #Creating a vector for each numeric column
+    #Each contains the column name, mean, min and max
+    #Each vector added as a row in numeric_summ
+)
+}
+numeric_summ
+```
+
+The below table shows a summary of the **non-numeric** variables in the
+*taxi_trips* dataset. After the removal of outliers, there are
+**49,281** taxi trips remaining and available for analysis.
+
+```{r Exploring tax_trips2}
+#| echo: FALSE
+
+character_summ <- as_tibble(NULL)
+  #empty tibble template
+
+for (name in names(select(taxi_trips, where(function(x) is.character(x) | is.factor(x))))){
+    #looping through non-numeric columns
+  character_summ <- bind_rows(character_summ,
+                             as_tibble(
+                               list(Column=name,
+                                 unique_values=n_distinct(taxi_trips[[name]], na.rm=TRUE))
+                             ))
+  #Creating a vector for each column
+  #Each contains the column name and number of unique values
+  #Each vector added as a row in character_summ
+}
+
+character_summ
+```
+
+# The Final Dataset
+
+The final dataset, from which analysis will be conducted, contains a
+single row for each taxi trip. For each trip, information on payment,
+taxi provider, time and location, and other miscellaneous information is
+available. Below is a view of this dataset.
+
+```{r Creating Details Dataset}
+#| echo: FALSE
+
+#Transposing
+taxi_time_location_wide <- pivot_wider(taxi_time_location,
+                                        id_cols = "unique_id",
+                                        names_from="trip_type",
+                                        values_from=c("time","location_code_id"))
+  #One observation for each unique ID
+  #Each observation contains both the pickup/dropoff time and location
+
+#Changing column names
+names(taxi_time_location_wide) <- c("unique_id","pickup_time","dropoff_time",
+                                    "pickup_location_code_id",
+                                    "dropoff_location_code_id")
+
+taxi_time_location_wide <- taxi_time_location_wide %>% 
+  mutate(pickup_year=year(pickup_time),
+         pickup_date=date(pickup_time),
+         trip_season=case_when(
+           pickup_date %within%
+             as.interval((dmy("19JUN2021")-dmy("20MAR2021")),
+                         dmy("20MAR2021"))~"Spring",
+           pickup_date %within%
+             as.interval((dmy("21SEP2021")-dmy("20JUN2021")),
+                         dmy("20JUN2021"))~"Summer",
+           pickup_date %within%
+             as.interval((dmy("20DEC2021")-dmy("22SEP2021")),
+                         dmy("22SEP2021"))~"Autumn",
+           !is.na(pickup_date)~"Winter",
+           .default=NA
+         ),
+         pickup_weekday=wday(pickup_time, label=TRUE, abbr=FALSE),
+         pickup_hour=hour(pickup_time),
+         trip_duration=as.duration(dropoff_time-pickup_time))
+  #New columns created -- pickup year, weekday, hour, and date, pickup season
+  #and trip duration
+
+
+
+#Merging ----
+taxi_trips_nyc <- left_join(taxi_trips,
+                            taxi_time_location_wide,
+                            by="unique_id",
+                            relationship = "one-to-one") %>% 
+  #First merge creates a dataframe with one observation per unique ID
+  #and now included all details of the date, time and distance of
+  #the trip
+  left_join(select(taxi_zone_lookup, c(location_id, borough)),
+            by=join_by(pickup_location_code_id==location_id),
+            relationship="many-to-one") %>% 
+  rename(pickup_borough=borough) %>%
+  #Second merge adds the column specifying the borough where
+  #the passenger was picked up
+  left_join(select(taxi_zone_lookup, c(location_id, borough)),
+            by=join_by(dropoff_location_code_id==location_id),
+            relationship="many-to-one") %>%
+  rename(dropoff_borough=borough) %>% 
+  mutate(same_borough=(pickup_borough==dropoff_borough))
+  #Third merge adds the column specifying dropoff borough
+
+head(taxi_trips_nyc)
+```
+
+# Analysis
+
+## Average spent with Green Taxi vendor across the week
+
+The below bar graph shows the average amount spent (£) with the Green
+Taxi vendor each weekday. The average per day is consistent, and there
+is no overlap in the error bars, suggesting there is no significant
+difference in the average amount spent each weekday.
+
+```{r Question1}
+#| echo: FALSE
+
+cost_by_week <- taxi_trips_nyc %>% 
+  filter(vendor_id=="1" & total_amount >= 0) %>% 
+  group_by(wday(pickup_time, label = TRUE)) %>% 
+  summarise(average_spent=mean(total_amount),
+            std=sd(total_amount))
+  #Filtered by rows where the vendor is the Green Taxi company
+  #and where the total amount is a positive value
+  #Grouped by days of week and the mean amount spent and
+  #the SD of the amount spent calculated by week
+
+names(cost_by_week) <- c("weekday", "average_spent", "std")
+
+
+ggplot(cost_by_week,
+       aes(weekday,
+           average_spent)) +
+  geom_bar(stat="identity",
+           fill="#81D5DE") +
+  geom_errorbar(aes(x=weekday,
+                    ymin=average_spent-std,
+                    ymax=average_spent+std),
+                width=0.4) +
+  labs(title=glue::glue("The Average Amount Spent with the Green Taxi Vendor
+                         Across the Week"),
+       x="Weekday",
+       y="Average Spent (GBP)") +
+  geom_text(aes(label=round(average_spent, 2)),
+            vjust=8,
+            color="black") +
+  theme_classic()
+```
+
+## Factors affecting tip amount with Green Taxi vendor
+
+The graphs below show the relationship between five individual variables
+and the tip amount for the Green Taxi vendor. Across all five variables,
+there appears to be little to no influence on the tip amount. There are
+some conditions where no tips are given, such as when a journey involves
+7 passengers; however, this is due to no trips occurring under such
+conditions.
+
+::: panel-tabset
+### Pickup Hour
+
+```{r}
+#| echo: FALSE 
+
+taxi_trips_tips <- taxi_trips_nyc %>% 
+  filter(tip_amount >= 0)
+  #Filtering out where the tip amount is negative
+
+tips_by_hour <- taxi_trips_tips %>% 
+  group_by(hour(pickup_time)) %>% 
+  summarise(mean_tip=mean(tip_amount),
+            std=sd(tip_amount))
+  #Grouping by pickup hour and calculating the mean/sd tip each hour
+names(tips_by_hour) <- c("hour", "mean_tip", "std")
+
+
+ggplot(tips_by_hour,
+       aes(x=hour,
+           y=mean_tip)) +
+  geom_bar(stat="identity",
+           fill="#AFDEC9") +
+  geom_errorbar(aes(x=hour,
+                    ymin=mean_tip-std,
+                    ymax=mean_tip+std),
+                width=0.2) +
+  labs(title=glue::glue("The Average Tip Amount Each Hour"),
+       x="Hour",
+       y="Average Tip (GBP)") +
+  theme_classic()
+```
+
+### Payment Type
+
+```{r}
+#| echo: FALSE
+
+tips_by_ptype <- taxi_trips_tips %>% 
+  group_by(payment_type) %>% 
+  summarise(mean_tip=mean(tip_amount),
+            std=sd(tip_amount))
+
+names(tips_by_ptype) <- c("payment_type", "mean_tip", "std")
+
+ggplot(tips_by_ptype,
+       aes(x=payment_type,
+           y=mean_tip)) +
+  geom_bar(stat="identity",
+           fill="#CDAEF5") +
+  geom_errorbar(aes(x=payment_type,
+                    ymin=mean_tip-std,
+                    ymax=mean_tip+std),
+                width=0.2) +
+  labs(title=glue::glue("The Average Tip Amount by Each Payment Method"),
+       x="Payment Method",
+       y="Average Tip (GBP)") +
+  geom_text(aes(label=round(mean_tip,2)),
+            vjust=-0.25,
+            hjust=1.6) +
+  theme_classic()
+```
+
+### Passenger Count
+
+```{r}
+#| echo: FALSE
+
+tips_by_pax <- taxi_trips_tips %>% 
+  filter(!is.na(passenger_count)) %>% 
+  group_by(passenger_count) %>% 
+  summarise(mean_tip=mean(tip_amount),
+            std=sd(tip_amount))
+
+names(tips_by_pax) <- c("passenger_count", "mean_tip", "std")
+
+ggplot(tips_by_pax,
+       aes(x=passenger_count,
+           y=mean_tip)) +
+  geom_bar(stat="identity",
+           fill="#ED85B3") +
+  geom_errorbar(aes(x=passenger_count,
+                    ymin=mean_tip-std,
+                    ymax=mean_tip+std),
+                width=0.2) +
+  labs(title=glue::glue("The Average Tip Amount by Passenger Count"),
+       x="Passenger Count",
+       y="Average Tip (GBP)") +
+  geom_text(aes(label=round(mean_tip,2)),
+            vjust=-0.2,
+            hjust=-0.1) +
+  theme_classic()
+```
+
+### Pickup Borough
+
+```{r}
+#| echo: False
+
+tips_by_borough <- taxi_trips_tips %>%
+  filter(!is.na(pickup_borough)) %>% 
+  group_by(pickup_borough) %>% 
+  summarise(mean_tip=mean(tip_amount),
+            std=sd(tip_amount))
+
+names(tips_by_borough) <- c("pickup_borough", "mean_tip", "std")
+
+ggplot(tips_by_borough,
+       aes(x=pickup_borough,
+           y=mean_tip)) +
+  geom_bar(stat="identity",
+           fill="#CFBF69") +
+  geom_errorbar(aes(x=pickup_borough,
+                    ymin=mean_tip-std,
+                    ymax=mean_tip+std),
+                width=0.2) +
+  labs(title=glue::glue("The Average Tip Amount by Pickup Borough"),
+       x="Pickup Borough",
+       y="Average Tip (GBP)") +
+  geom_text(aes(label=round(mean_tip,2)),
+            vjust=-0.2,
+            hjust=-0.1) +
+  theme_classic()
+```
+
+### Trip Distance
+
+```{r}
+#| echo: FALSE
+#| message: FALSE
+
+ggplot(taxi_trips_tips,
+       aes(x=trip_distance,
+           y=tip_amount)) +
+  geom_point(alpha=0.3,
+             colour="#D18A77") +
+  geom_smooth(colour="#5439FA") +
+  labs(title="Tip Amount against Trip Distance",
+       x="Trip Distance (miles)",
+       y="Tip Amount (GBP)") +
+  theme_minimal()
+```
+:::
+
+## Revenue by Taxi Vendor
+
+Below are two graphs showing the same information -- the total revenue
+by taxi vendor across 2021. One graph interprets negative
+charges/payments as corrupt/incorrectly input data, whereas the other
+includes their absolute values. The difference between the two graphs is
+minimal, and both show the same pattern. The total revenue accumulated
+for Uber and 'Other' vendors as far greater than the total revenue of
+the Green Taxi company.
+
+::: panel-tabset
+### Removing Negatives
+
+```{r}
+#| echo: FALSE
+
+taxi_trips_no_neg <- taxi_trips_nyc %>% 
+  filter(if_any(where(is.numeric),
+                function(x) x >= 0))
+
+vendor_rev <- taxi_trips_no_neg %>% 
+  group_by(vendor_id) %>% 
+  summarise(total_revenue=sum(total_amount))
+
+ggplot(vendor_rev,
+       aes(vendor_id,
+           total_revenue)) +
+  geom_bar(stat = "identity",
+           fill="#9C305F") +
+  labs(title="Total Revenue by Taxi Vendor",
+       x="Vendor ID",
+       y="Total Revenue (GBP)") +
+  geom_text(aes(label=total_revenue),
+            vjust=1.5,
+            color="white") +
+  theme_classic()
+```
+
+### Using Absolute Values
+
+```{r}
+#| echo: FALSE
+#| warning: FALSE
+
+taxi_trips_abs <- taxi_trips %>% 
+  mutate(across(is.numeric,
+                function(x) x <- abs(x)))
+
+vendor_rev2 <- taxi_trips_abs %>% 
+  group_by(vendor_id) %>% 
+  summarise(total_revenue=sum(total_amount))
+
+ggplot(vendor_rev2,
+       aes(vendor_id,
+           total_revenue)) +
+  geom_bar(stat = "identity",
+           fill="#8C4D66") +
+  labs(title="Total Revenue by Taxi Vendor",
+       x="Vendor ID",
+       y="Total Revenue (GBP)") +
+  geom_text(aes(label=total_revenue),
+            vjust=1.5,
+            color="white") +
+  theme_classic()
+```
+:::
+
+## Total Number of Rides by Vendor
+
+Before producing the graph below, voided trips were excluded from
+analysis, which removed all trips that were provided by 'other' vendors.
+
+Uber had a significantly larger number of rides than the Green Taxi
+company, with over six times the number of Green Taxi rides.
+
+```{r}
+#| echo: FALSE
+
+valid_trips <- taxi_trips_nyc %>% 
+  filter(payment_type!="7") %>% 
+  group_by(vendor_id) %>% 
+  summarise(total_rides = n())
+
+ggplot(valid_trips,
+       aes(vendor_id,
+           total_rides)) +
+  geom_bar(stat="identity",
+           fill="#839FCC") +
+  labs(title="The Total Number of Rides for Each Vendor",
+       x="Vendor ID",
+       y="Total Number of Rides") +
+  geom_text(aes(label=total_rides),
+            vjust=1.5,
+            color="white") +
+  theme_classic()
+```
+
+## Green Taxi and Uber Revenue Through Time
+
+Before the below graph was created, the dataset was filtered for trips
+that occurred only in July. This is due to there being only one trip
+that occurred in both June and August, across the two vendors.
+
+Throughout the month of July, Uber has much greater revenue than the
+Green Taxi company. This is expected, due to the much larger volume of
+trips that Uber provides, as seen in the previous graph.
+
+```{r}
+#| echo: FALSE
+#| message: FALSE
+
+time_series2 <- taxi_trips_nyc %>% 
+  filter(vendor_id %in% c(1,2),
+         pickup_date %within% interval(dmy("01JUL2021"),
+                                       dmy("31JUL2021"))) %>% 
+  group_by(pickup_date, vendor_id) %>% 
+  summarise(revenue=sum(total_amount))
+  #This time, filtering for only the trips in July
+
+ggplot(time_series2,
+       aes(x=pickup_date,
+           y=revenue,
+           colour=vendor_id)) +
+  geom_line() +
+  labs(title="Total Revenue through 2021 for Green Taxi and Uber",
+       x="Pickup Date",
+       y="Total Revenue (GBP)",
+       colour="Vendor ID") +
+  theme_minimal()
+```
+
+## Green Taxi Revenue by Trip Type
+
+Inner-city journeys accrued much greater revenue compared to outer-city
+journeys. This is to be expected with taxi companies, as they typically
+operate on a more local scale. However, the real total revenue for
+outer-city journeys may be greater than what is presented below. As part
+of the data cleaning process, trips with extreme values in the
+*trip_distance* variable were removed as they caused great right skew in
+the dataset. These trips were also contentious due to other variables,
+such as having extremely high travel times. However, it is likely that
+some valid journeys were removed, and it is probable that such journeys
+would cost more than the shorter journeys that remain in the dataset.
+
+```{r}
+#| echo: FALSE
+green_by_type <- taxi_trips_no_neg %>% 
+  filter(vendor_id=="1") %>% 
+  group_by(trip_type) %>% 
+  summarise(total_revenue=sum(total_amount))
+
+ggplot(green_by_type,
+       aes(x=trip_type,
+           y=total_revenue)) +
+  geom_bar(stat="identity",
+           fill="#83CCC0") +
+  labs(title="Total Revenue for Green Taxi by Trip Type",
+       x="Trip Type",
+       y="Total Revenue (GBP)") +
+  geom_text(aes(label=total_revenue),
+            vjust=-0.3) +
+  theme_classic()
+```
+
+## Population Borough Locations for Green Taxi
+
+The Green Taxi company is most popular in Manhattan and least popular in
+Staten Island, and this pattern is reflected in the trips provided by
+Uber. However, unlike the Green Taxi company and Uber, the 'Other'
+vendors are most popular in Brooklyn.
+
+When compared across other vendors, the Green Taxi company is always
+less popular than Uber. They are also less population than 'Other'
+vendors, except for in Manhattan.
+
+There is a potential gap in the market with respect to taxis in Staten
+Island. Only Uber has any trips from Staten Island, and there are few
+(n=8), which presents an opportunity for the Green Taxi company to fill
+this niche.
+
+::: panel-tabset
+### Green Taxi
+
+```{r}
+#| echo: FALSE
+
+green_by_borough <- taxi_trips_nyc %>%
+  filter(vendor_id=="1",
+         !is.na(pickup_borough)) %>% 
+  group_by(pickup_borough) %>%
+  summarise(total_trips=n())
+
+ggplot(green_by_borough,
+       aes(pickup_borough,
+           total_trips)) +
+  geom_bar(stat="identity",
+           fill="#334D96") +
+  labs(title="The Frequency of Pickup Borough Locations for Green Taxi",
+       x="Pickup Borough",
+       y="Total Trips") +
+  geom_text(aes(label=total_trips),
+            vjust=-0.3) +
+  theme_classic()
+```
+
+### vs Competitors
+
+```{r}
+#| echo: FALSE
+#| message: FALSE
+
+by_borough <- taxi_trips_nyc %>%
+  filter(!is.na(pickup_borough)) %>% 
+  group_by(vendor_id,
+           pickup_borough) %>%
+  summarise(total_trips=n())
+
+ggplot(by_borough,
+       aes(pickup_borough,
+           total_trips,
+           fill=vendor_id)) +
+  geom_bar(stat="identity",
+           position=position_dodge(preserve="single")) +
+  labs(title="The Total Number of Trips from Each Borough Across all Vendors",
+       x="Pickup Borough",
+       y="Total Number of Trips",
+       fill="Vendor ID") +
+  scale_fill_brewer(palette="Set2") +
+  theme_classic()
+```
+:::
+
+## Peak Hours for each Vendor
+
+Each vendor has a different peak time of day:
+
+-   Green Taxi maintains their highest volume of trips between 0800 and
+    1800
+-   Uber peaks between 1500 and 18:00
+-   'Other' vendors peak at 08:00
+
+Uber is the most active vendor in the evening, and is the most popular
+vendor at all times, except for between 0400 and 0500.
+
+```{r}
+#| echo: FALSE
+#| message: FALSE
+
+vendor_ts <- taxi_trips_nyc %>% 
+  group_by(hour(pickup_time), vendor_id) %>% 
+  summarise(total_trips=n())
+
+names(vendor_ts) <- c("hour", "vendor_id", "total_trips")
+
+ggplot(vendor_ts,
+       aes(hour,
+           total_trips,
+           colour=vendor_id)) +
+  geom_line() +
+  theme_minimal() +
+  labs(title="The Frequency of Trips by Hour for each Taxi Vendor",
+       x="Hour",
+       y="Number of Trips",
+       colour="Vendor ID")
+```
+
+## Disputed Trips
+
+The proportion of trips that are disputed are almost ten times greater
+for the Green Taxi company than for Uber. On the otherhand, 'Other' taxi
+companies have no disputed trips because **all** of their trips are
+voided.
+
+```{r}
+#| echo: FALSE
+#| warning: FALSE
+
+vendor_disputed <- taxi_trips_nyc %>% 
+  group_by(vendor_id) %>% 
+  summarise(total_trips=n())
+
+v_d <- taxi_trips_nyc %>% 
+  filter(payment_type=="4") %>% 
+  group_by(vendor_id) %>% 
+  summarise(total_disputed=n())
+
+vendor_disputed <- left_join(vendor_disputed,
+                         v_d,
+                         by="vendor_id",
+                         relationship = "one-to-one")
+
+vendor_disputed <- vendor_disputed %>% 
+  mutate(prop_disputed=(total_disputed / total_trips))
+
+ggplot(vendor_disputed,
+       aes(x=vendor_id,
+           y=prop_disputed)) +
+  geom_bar(stat="identity",
+           fill="#B0686E") +
+  labs(title="The Proportion of Trips that are Disputed for each Taxi Vendor",
+       x="Vendor ID",
+       y="Proportion") +
+  geom_text(aes(label=round(prop_disputed,4)),
+            vjust=-0.2) +
+  theme_classic()
+
+```

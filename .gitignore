@@ -1,0 +1,14 @@
+# R session/project files
+.Rhistory
+.Rproj.user/
+.RData
+.Ruserdata
+
+# R/Quarto generated files
+*_files/
+files/
+figure-html/
+libs/
+
+# System files
+.DS_Store
